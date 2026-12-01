@@ -19401,6 +19401,295 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
       return torch.cdist(x1, x2, p=100000.0)
 
     self.assert_close_tpu_vs_cpu(fn)
+  # ============================================================================
+  # aten::huber_loss_backward and aten::huber_loss_backward.out tests
+  # ============================================================================
+
+  @parameterized.product(
+      dtype=[torch.float32, torch.float64, torch.bfloat16, torch.float16],
+      reduction=[0, 1, 2],
+      delta=[0.25, 1.0, 2.5],
+  )
+  def test_huber_loss_backward_simple(self, dtype, reduction, delta):
+    """Tests aten::huber_loss_backward, .out, and autograd across dtypes, reductions, and deltas."""
+    x = torch.linspace(-4.0, 4.0, 12, dtype=dtype).reshape(3, 4)
+    target = torch.linspace(-1.0, 1.0, 12, dtype=dtype).reshape(3, 4)
+    grad_shape = x.shape if reduction == 0 else ()
+    grad_out = torch.linspace(-2.0, 3.0, max(1, x.numel()), dtype=dtype)[
+        : max(1, grad_shape[0] * grad_shape[1] if grad_shape else 1)
+    ].reshape(grad_shape)
+    reduction_str = {0: "none", 1: "mean", 2: "sum"}[reduction]
+
+    def compute(device):
+      g = to(grad_out, device)
+      inp = to(x, device)
+      tgt = to(target, device)
+      res = torch.ops.aten.huber_loss_backward(g, inp, tgt, reduction, delta)
+      out = torch.empty_like(res)
+      torch.ops.aten.huber_loss_backward.out(
+          g, inp, tgt, reduction, delta, grad_input=out
+      )
+
+      inp_ag = to(x, device).detach().requires_grad_(True)
+      loss = torch.nn.functional.huber_loss(
+          inp_ag, tgt, reduction=reduction_str, delta=delta
+      )
+      loss.backward(g)
+      return res, out, inp_ag.grad
+
+    rtol = 1e-2 if dtype in (torch.bfloat16, torch.float16) else 1e-5
+    atol = 1e-2 if dtype in (torch.bfloat16, torch.float16) else 1e-5
+    self.assert_close_tpu_vs_cpu(compute, rtol=rtol, atol=atol)
+
+  @parameterized.product(
+      reduction=[0, 1, 2],
+      shapes=[
+          ((2, 1, 4), (2, 3, 4)),  # self broadcasts (norm uses self.numel())
+          ((2, 3, 4), (1, 3, 1)),  # target broadcasts
+          ((), ()),  # 0-d scalars
+          ((), (2, 3)),  # 0-d self broadcasts to 2-d
+          ((0,), (0,)),  # 1-d zero-sized
+          ((0, 4), (0, 4)),  # 2-d zero-sized
+      ],
+  )
+  def test_huber_loss_backward_shapes_and_broadcast(self, reduction, shapes):
+    """Tests broadcasting, 0-d scalars, and empty tensors for huber_loss_backward."""
+    self_shape, target_shape = shapes
+    bcast_shape = torch.broadcast_shapes(self_shape, target_shape)
+    grad_shape = bcast_shape if reduction == 0 else ()
+    x = torch.randn(self_shape, dtype=torch.float32) * 3.0
+    target = torch.randn(target_shape, dtype=torch.float32) * 3.0
+    grad_out = torch.randn(grad_shape, dtype=torch.float32)
+
+    def compute(device):
+      g = to(grad_out, device)
+      inp = to(x, device)
+      tgt = to(target, device)
+      res = torch.ops.aten.huber_loss_backward(g, inp, tgt, reduction, 1.0)
+      out = torch.empty_like(res)
+      torch.ops.aten.huber_loss_backward.out(
+          g, inp, tgt, reduction, 1.0, grad_input=out
+      )
+      return res, out
+
+    self.assert_close_tpu_vs_cpu(compute)
+
+  @parameterized.parameters(torch.float32, torch.bfloat16)
+  def test_huber_loss_backward_boundary_and_special_values(self, dtype):
+    """Checks exact |x - y| == delta transition points and IEEE-754 special values."""
+    delta = 1.5
+    # Pair non-finite/boundary diffs with zero, finite, and non-finite grad_output
+    # (e.g. x = +/-inf with grad_output = 0 must produce +/-0.0, not NaN, whereas
+    # x = NaN with grad_output = 0 must propagate NaN).
+    diffs = torch.tensor(
+        [
+            -float("inf"),
+            -float("inf"),
+            -3.0,
+            -delta,
+            -0.5,
+            -0.0,
+            0.0,
+            0.5,
+            delta,
+            3.0,
+            float("inf"),
+            float("inf"),
+            float("nan"),
+            0.5,
+        ],
+        dtype=dtype,
+    )
+    grad_out = torch.tensor(
+        [
+            0.0,
+            2.0,
+            1.5,
+            2.0,
+            -1.0,
+            1.0,
+            1.0,
+            2.0,
+            -2.0,
+            1.5,
+            0.0,
+            2.0,
+            0.0,
+            float("nan"),
+        ],
+        dtype=dtype,
+    )
+    target = torch.ones_like(diffs)
+    x = target + diffs
+
+    def compute(device):
+      g = to(grad_out, device)
+      inp = to(x, device)
+      tgt = to(target, device)
+      res = torch.ops.aten.huber_loss_backward(g, inp, tgt, 0, delta)
+      out = torch.empty_like(res)
+      torch.ops.aten.huber_loss_backward.out(
+          g, inp, tgt, 0, delta, grad_input=out
+      )
+      return res, out
+
+    self.assert_close_tpu_vs_cpu(compute)
+
+  @parameterized.named_parameters(
+      (
+          "float32_self_bfloat16_target",
+          torch.float32,
+          torch.float32,
+          torch.bfloat16,
+      ),
+      (
+          "bfloat16_self_float32_target",
+          torch.bfloat16,
+          torch.bfloat16,
+          torch.float32,
+      ),
+      (
+          "float16_self_bfloat16_target",
+          torch.float16,
+          torch.float16,
+          torch.bfloat16,
+      ),
+      (
+          "float32_self_float64_target",
+          torch.float32,
+          torch.float32,
+          torch.float64,
+      ),
+      (
+          "bfloat16_grad_float32_self_int32_target",
+          torch.bfloat16,
+          torch.float32,
+          torch.int32,
+      ),
+  )
+  def test_huber_loss_backward_mixed_dtypes(
+      self, grad_dtype, self_dtype, target_dtype
+  ):
+    """Tests mixed-dtype promotion with self output dtype and end-to-end autograd."""
+    grad_out = torch.tensor(1.25, dtype=grad_dtype)
+    x = torch.randn(2, 3).mul(3).to(self_dtype)
+    target = torch.randn(2, 3).mul(3).to(target_dtype)
+
+    def compute(device):
+      g = to(grad_out, device)
+      inp = to(x, device)
+      tgt = to(target, device)
+      res = torch.ops.aten.huber_loss_backward(g, inp, tgt, 1, 1.0)
+      out = torch.empty_like(res)
+      torch.ops.aten.huber_loss_backward.out(
+          g, inp, tgt, 1, 1.0, grad_input=out
+      )
+      inp_ag = to(x, device).detach().requires_grad_(True)
+      loss = torch.nn.functional.huber_loss(inp_ag, tgt, delta=0.5)
+      loss.backward()
+      return res, out, inp_ag.grad
+
+    rtol = 1e-2 if self_dtype in (torch.bfloat16, torch.float16) else 1e-4
+    atol = 1e-2 if self_dtype in (torch.bfloat16, torch.float16) else 1e-4
+    self.assert_close_tpu_vs_cpu(compute, rtol=rtol, atol=atol)
+
+  @parameterized.named_parameters(
+      ("empty_out_resized", 0, (0,), torch.float32, False),
+      ("wrong_shape_out_resized", 1, (5,), torch.float32, False),
+      ("downcast_out_dtype", 0, (2, 3), torch.bfloat16, False),
+      ("upcast_out_dtype", 1, (2, 3), torch.float64, False),
+      ("integral_out_dtype", 0, (2, 3), torch.int32, True),
+  )
+  def test_huber_loss_backward_out_variants(
+      self, reduction, out_shape, out_dtype, allow_failure
+  ):
+    """Tests aten::huber_loss_backward.out resizing, dtype casting, and donation."""
+    x = torch.randn(2, 3, dtype=torch.float32) * 2.0
+    target = torch.randn(2, 3, dtype=torch.float32) * 2.0
+    grad_shape = (2, 3) if reduction == 0 else ()
+    grad_out = torch.randn(grad_shape, dtype=torch.float32)
+
+    def compute(device):
+      out = torch.empty(out_shape, dtype=out_dtype, device=device)
+      torch.ops.aten.huber_loss_backward.out(
+          to(grad_out, device),
+          to(x, device),
+          to(target, device),
+          reduction,
+          1.0,
+          grad_input=out,
+      )
+      if out_dtype == torch.float32 and out_shape == (2, 3):
+        inp_inplace = to(x, device).clone()
+        torch.ops.aten.huber_loss_backward.out(
+            to(grad_out, device),
+            inp_inplace,
+            to(target, device),
+            reduction,
+            1.0,
+            grad_input=inp_inplace,
+        )
+        return out, inp_inplace
+      return out
+
+    rtol = 1e-2 if out_dtype == torch.bfloat16 else 1e-5
+    atol = 1e-2 if out_dtype == torch.bfloat16 else 1e-5
+    self.assert_close_tpu_vs_cpu(
+        compute, allow_failure=allow_failure, rtol=rtol, atol=atol
+    )
+
+  def test_huber_loss_backward_non_contiguous(self):
+    """Tests aten::huber_loss_backward and .out with non-contiguous inputs."""
+    grad_out = torch.randn(6, 4)
+    x = torch.randn(4, 6) * 2.0
+    target = torch.randn(6, 4) * 2.0
+
+    def compute(device):
+      g = to(grad_out, device).t()[:, ::2]
+      inp = to(x, device)[:, ::2]
+      tgt = to(target, device).t()[:, ::2]
+      res = torch.ops.aten.huber_loss_backward(g, inp, tgt, 0, 1.0)
+      out = torch.empty_like(res)
+      torch.ops.aten.huber_loss_backward.out(
+          g, inp, tgt, 0, 1.0, grad_input=out
+      )
+      return res, out
+
+    self.assert_close_tpu_vs_cpu(compute)
+
+  @parameterized.named_parameters(
+      ("int32_inputs", torch.int32, (2, 3), (2, 3), 1, 1.0),
+      ("bool_inputs", torch.bool, (2, 3), (2, 3), 1, 1.0),
+      ("complex64_inputs", torch.complex64, (2, 3), (2, 3), 1, 1.0),
+      ("incompatible_shapes", torch.float32, (2, 3), (2, 4), 1, 1.0),
+  )
+  def test_huber_loss_backward_invalid_inputs(
+      self, dtype, self_shape, target_shape, reduction, delta
+  ):
+    """Tests error parity between TPU and CPU for invalid backward inputs."""
+    grad_out = torch.ones((), dtype=dtype)
+    x = torch.ones(self_shape, dtype=dtype)
+    target = torch.ones(target_shape, dtype=dtype)
+
+    self.assert_close_tpu_vs_cpu(
+        lambda device: torch.ops.aten.huber_loss_backward(
+            to(grad_out, device), to(x, device), to(target, device), reduction,
+            delta,
+        ),
+        allow_failure=True,
+    )
+    out_dtype = dtype if dtype.is_floating_point else torch.float32
+    self.assert_close_tpu_vs_cpu(
+        lambda device: torch.ops.aten.huber_loss_backward.out(
+            to(grad_out, device),
+            to(x, device),
+            to(target, device),
+            reduction,
+            delta,
+            grad_input=torch.empty(0, dtype=out_dtype, device=device),
+        ),
+        allow_failure=True,
+    )
 
 
 class OpsCustomOpUnitTest(TorchTpuVsCpuTestBase):

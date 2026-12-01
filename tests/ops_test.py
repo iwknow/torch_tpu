@@ -3995,11 +3995,7 @@ class TestOps(op_testing.OpInfoTestBase):
     )
 
   def test_nn_functional_huber_loss(self):
-    self.do_test_op(
-        "nn.functional.huber_loss",
-        # TODO: Enable check_grad=True once huber_loss_backward is implemented.
-        check_grad=False,
-    )
+    self.do_test_op("nn.functional.huber_loss")
 
   def test_nn_functional_mse_loss(self):
     self.do_test_op(
@@ -5815,10 +5811,6 @@ class TestOps(op_testing.OpInfoTestBase):
   @op_testing.unimplemented_on_tpu
   def test_nn_functional_hinge_embedding_loss(self):
     self.do_test_op("nn.functional.hinge_embedding_loss")
-
-  @op_testing.unimplemented_on_tpu
-  def test_nn_functional_huber_loss(self):
-    self.do_test_op("nn.functional.huber_loss")
 
   @op_testing.unimplemented_on_tpu
   def test_nn_functional_instance_norm(self):

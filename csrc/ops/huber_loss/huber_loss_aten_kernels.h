@@ -30,6 +30,17 @@ at::Tensor AtenHuberLoss(const at::Tensor& self, const at::Tensor& target,
 at::Tensor& AtenHuberLossOut(const at::Tensor& self, const at::Tensor& target,
                              int64_t reduction, double delta, at::Tensor& out);
 
+at::Tensor AtenHuberLossBackward(const at::Tensor& grad_output,
+                                 const at::Tensor& self,
+                                 const at::Tensor& target, int64_t reduction,
+                                 double delta);
+
+at::Tensor& AtenHuberLossBackwardOut(const at::Tensor& grad_output,
+                                     const at::Tensor& self,
+                                     const at::Tensor& target,
+                                     int64_t reduction, double delta,
+                                     at::Tensor& grad_input);
+
 }  // namespace torch_tpu
 
 #endif  // TORCH_TPU_CSRC_OPS_HUBER_LOSS_HUBER_LOSS_ATEN_KERNELS_H_

@@ -471,6 +471,8 @@ enum class OpName {
   kHistc,
   kHistcOut,
   kHuberLoss,
+  kHuberLossBackward,
+  kHuberLossBackwardOut,
   kHuberLossOut,
   kIlshiftScalar,
   kIlshiftTensor,
@@ -1815,6 +1817,10 @@ ToString(  // NOLINT(google-readability-function-size)
       return "histc.out";
     case OpName::kHuberLoss:
       return "huber_loss";
+    case OpName::kHuberLossBackward:
+      return "huber_loss_backward";
+    case OpName::kHuberLossBackwardOut:
+      return "huber_loss_backward.out";
     case OpName::kHuberLossOut:
       return "huber_loss.out";
     case OpName::kIlshiftScalar:

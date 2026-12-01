@@ -222,7 +222,6 @@ UNREGISTERED_OPS = frozenset([
     'histogram.bins_tensor_out',
     'hspmm',
     'hspmm.out',
-    'huber_loss_backward.out',
     'hypot.out',
     'i0.out',
     'igamma.out',
@@ -486,6 +485,9 @@ REGISTRATION_OVERRIDES = frozenset([
     # gru.input is registered to provide an optimized fused StableHLO kernel
     # on TPU, overriding the default PyTorch decomposition.
     'gru.input',
+    # huber_loss_backward is registered directly to avoid allocating and zeroing
+    # an intermediate buffer via zeros_like before huber_loss_backward.out.
+    'huber_loss_backward',
     # TODO(b/525550199): Remove ldexp overrides once we upgrade to PyTorch
     # v2.13.
     'ldexp.Tensor',

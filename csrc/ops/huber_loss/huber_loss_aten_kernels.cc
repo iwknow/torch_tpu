@@ -22,6 +22,7 @@
 #include "ATen/core/ATen_fwd.h"
 #include "ATen/core/Reduction.h"
 #include "ATen/core/TensorBody.h"
+#include "ATen/native/TypeProperties.h"
 #include "ATen/ops/result_type.h"
 #include "absl/status/statusor.h"
 #include "c10/core/ScalarType.h"
@@ -135,7 +136,7 @@ absl::StatusOr<HuberLossPrepared> PrepareHuberLoss(
 
   TT_ASSIGN_OR_RETURN(const mlir::ElementType out_dtype,
                       ConvertTo<mlir::ElementType>(out_scalar_type));
-  const at::ScalarType comp_type = ToAccumulateType(result_dtype);
+  const at::ScalarType comp_type = InferComputationDtype(result_dtype);
   TT_ASSIGN_OR_RETURN(const mlir::ElementType computation_dtype,
                       ConvertTo<mlir::ElementType>(comp_type));
 
@@ -146,6 +147,106 @@ absl::StatusOr<HuberLossPrepared> PrepareHuberLoss(
   };
 
   return HuberLossPrepared{
+      .out_dtype = out_dtype,
+      .out_dims = std::move(out_dims),
+      .computation_dtype = computation_dtype,
+      .op_builder = std::move(op_builder),
+  };
+}
+
+absl::StatusOr<mlir::MlirOp> BuildHuberLossBackwardShlo(
+    mlir::MlirOp grad_output_op, mlir::MlirOp self_op, mlir::MlirOp target_op,
+    const int64_t reduction, const double delta) {
+  const mlir::RankedTensorType self_type = GetTensorTypeOrDie(self_op);
+  const mlir::Type elem_type = self_type.getElementType();
+  mlir::MlirBuilder& builder = self_op.getBuilder();
+
+  TT_ASSIGN_OR_RETURN(
+      (auto [grad_out_b, self_b, target_b]),
+      ApplyBroadcastIfNeeded(grad_output_op, self_op, target_op));
+
+  mlir::MlirOp diff = mlir::stablehlo::Subtract(self_b, target_b);
+  mlir::MlirOp scaled_grad = grad_out_b;
+  if (reduction == at::Reduction::Mean) {
+    // Upstream PyTorch normalizes by `1.0 / self.numel()` rather than the
+    // broadcasted output element count. `elem_type` is already `F32` or `F64`
+    // via `computation_dtype`.
+    mlir::MlirOp one = MakeScalarConstant(builder, 1.0, elem_type);
+    mlir::MlirOp numel = GetNumElements(self_op, elem_type);
+    mlir::MlirOp norm = mlir::stablehlo::Div(one, numel);
+    TT_ASSIGN_OR_RETURN(mlir::MlirOp norm_b,
+                        BroadcastIfNeeded(norm, grad_out_b));
+    scaled_grad = mlir::stablehlo::Mul(norm_b, grad_out_b);
+  }
+
+  // d/dx l_n = -norm * grad_output * delta if x_n - y_n < -delta
+  //             norm * grad_output * delta if x_n - y_n >  delta
+  //             norm * (x_n - y_n) * grad_output otherwise
+  mlir::MlirOp delta_op = MakeConstantLike(diff, delta);
+  mlir::MlirOp neg_delta_op = MakeConstantLike(diff, -delta);
+  mlir::MlirOp pos_linear_grad = mlir::stablehlo::Mul(scaled_grad, delta_op);
+  mlir::MlirOp neg_linear_grad = mlir::stablehlo::Neg(pos_linear_grad);
+  mlir::MlirOp quad_grad = mlir::stablehlo::Mul(scaled_grad, diff);
+
+  mlir::MlirOp is_gt_delta = mlir::stablehlo::Compare(
+      diff, delta_op, mlir::stablehlo::ComparisonDirection::GT);
+  mlir::MlirOp upper_or_quad =
+      mlir::stablehlo::Select(is_gt_delta, pos_linear_grad, quad_grad);
+
+  mlir::MlirOp is_lt_neg_delta = mlir::stablehlo::Compare(
+      diff, neg_delta_op, mlir::stablehlo::ComparisonDirection::LT);
+  return mlir::stablehlo::Select(is_lt_neg_delta, neg_linear_grad,
+                                 upper_or_quad);
+}
+
+struct HuberLossBackwardPrepared {
+  mlir::ElementType out_dtype;
+  Dimensions out_dims;
+  mlir::ElementType computation_dtype;
+  NAryMlirOpBuilder<3, 1> op_builder;
+};
+
+absl::StatusOr<HuberLossBackwardPrepared> PrepareHuberLossBackward(
+    const at::Tensor& grad_output, const at::Tensor& self,
+    const at::Tensor& target, const int64_t reduction, const double delta,
+    const at::ScalarType out_scalar_type) {
+  TT_ASSIGN_OR_RETURN(Dimensions out_dims,
+                      InferSize(self, target, grad_output));
+
+  // Match PyTorch's `huber_loss_backward_out` TensorIterator + AT_DISPATCH
+  // order: inputs promote to a common dtype, output castability is checked
+  // first, and then the promoted dtype is verified to be floating-point.
+  at::native::ResultTypeState state = {};
+  state = at::native::update_result_type_state(self, state);
+  state = at::native::update_result_type_state(target, state);
+  state = at::native::update_result_type_state(grad_output, state);
+  const at::ScalarType result_dtype = at::native::result_type(state);
+  TT_RET_CHECK(c10::canCast(result_dtype, out_scalar_type),
+               error::kInvalidArgument)
+      << "result type " << ToString(result_dtype)
+      << " can't be cast to the desired output type "
+      << ToString(out_scalar_type);
+
+  TT_RET_CHECK(c10::isFloatingType(result_dtype),
+               error::kPythonNotImplementedError)
+      << "not implemented for " << ToString(result_dtype);
+  TT_RETURN_IF_ERROR(ValidateNotLowPrecisionFloat(result_dtype));
+  TT_RETURN_IF_ERROR(ValidateNotLowPrecisionFloat(out_scalar_type));
+
+  TT_ASSIGN_OR_RETURN(const mlir::ElementType out_dtype,
+                      ConvertTo<mlir::ElementType>(out_scalar_type));
+  const at::ScalarType comp_type = InferComputationDtype(result_dtype);
+  TT_ASSIGN_OR_RETURN(const mlir::ElementType computation_dtype,
+                      ConvertTo<mlir::ElementType>(comp_type));
+
+  auto op_builder = [reduction, delta](FixedSizeSpan<mlir::MlirOp, 3> inputs)
+      -> absl::StatusOr<mlir::MlirOp> {
+    auto& [grad_output_op, self_op, target_op] = inputs;
+    return BuildHuberLossBackwardShlo(grad_output_op, self_op, target_op,
+                                      reduction, delta);
+  };
+
+  return HuberLossBackwardPrepared{
       .out_dtype = out_dtype,
       .out_dims = std::move(out_dims),
       .computation_dtype = computation_dtype,
@@ -198,6 +299,61 @@ at::Tensor& AtenHuberLossOut(const at::Tensor& self, const at::Tensor& target,
                                            {self, target}, out,
                                            std::move(options)));
         return out;
+      });
+}
+
+at::Tensor AtenHuberLossBackward(const at::Tensor& grad_output,
+                                 const at::Tensor& self,
+                                 const at::Tensor& target, int64_t reduction,
+                                 double delta) {
+  TT_KERNEL(
+      OpName::kHuberLossBackward, param_keys,
+      (grad_output, self, target, reduction, delta), {
+        // Upstream `aten::huber_loss_backward` allocates `grad_input =
+        // at::zeros_like(self)` and delegates to `huber_loss_backward_out`, so
+        // the output dtype is `self.scalar_type()`.
+        TT_ASSIGN_OR_THROW(
+            HuberLossBackwardPrepared prepared,
+            PrepareHuberLossBackward(grad_output, self, target, reduction,
+                                     delta, self.scalar_type()));
+
+        DispatchOpOptions<1> options = {
+            .out_dtype = prepared.out_dtype,
+            .out_dims = prepared.out_dims,
+            .computation_dtype = prepared.computation_dtype,
+            .op_param_cache_keys = std::move(param_keys),
+        };
+        TT_ASSIGN_OR_THROW(
+            DeviceBufferRef result_buf,
+            DispatchOp<3>(std::move(prepared.op_builder),
+                          {grad_output, self, target}, std::move(options)));
+        return MakeTensor(std::move(result_buf));
+      });
+}
+
+at::Tensor& AtenHuberLossBackwardOut(const at::Tensor& grad_output,
+                                     const at::Tensor& self,
+                                     const at::Tensor& target,
+                                     int64_t reduction, double delta,
+                                     at::Tensor& grad_input) {
+  TT_KERNEL(
+      OpName::kHuberLossBackwardOut, param_keys,
+      (grad_output, self, target, reduction, delta, grad_input), {
+        TT_ASSIGN_OR_THROW(
+            HuberLossBackwardPrepared prepared,
+            PrepareHuberLossBackward(grad_output, self, target, reduction,
+                                     delta, grad_input.scalar_type()));
+
+        DispatchOpOptions<1> options = {
+            .out_dtype = prepared.out_dtype,
+            .out_dims = prepared.out_dims,
+            .computation_dtype = prepared.computation_dtype,
+            .op_param_cache_keys = std::move(param_keys),
+        };
+        TT_THROW_IF_ERROR(DispatchOpOut<3>(
+            std::move(prepared.op_builder), {grad_output, self, target},
+            grad_input, std::move(options)));
+        return grad_input;
       });
 }
 

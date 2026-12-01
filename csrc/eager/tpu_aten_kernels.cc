@@ -777,6 +777,8 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   ImplStable<OpName::kHistc>(m, AtenHistc);
   ImplStable<OpName::kHistcOut>(m, AtenHistcOut);
   ImplStable<OpName::kHuberLoss>(m, AtenHuberLoss);
+  ImplStable<OpName::kHuberLossBackward>(m, AtenHuberLossBackward);
+  ImplStable<OpName::kHuberLossBackwardOut>(m, AtenHuberLossBackwardOut);
   ImplStable<OpName::kHuberLossOut>(m, AtenHuberLossOut);
   ImplStable<OpName::kIlshiftScalar>(m, AtenIlshiftScalar);
   ImplStable<OpName::kIlshiftTensor>(m, AtenIlshiftTensor);
